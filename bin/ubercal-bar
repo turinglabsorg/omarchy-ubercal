@@ -82,13 +82,19 @@ async function withLock(run) {
   try { return await run(); } finally { try { fs.rmdirSync(LOCK); } catch {} }
 }
 
-async function accessToken() {
+// ubercal deletes every access token of a grant when its refresh token is
+// used, so a token another ubercal-bar just refreshed away answers 401. With
+// `stale`, the token that got the 401: use a newer one if another process
+// already saved it, else refresh now.
+async function accessToken({ stale = null } = {}) {
   let auth = readJson(AUTH);
   if (!auth?.refresh_token) return null;
-  if (auth.access_token && auth.expires_at > Date.now() + 60000) return auth.access_token;
+  const usable = (a) => a.access_token && a.expires_at > Date.now() + 60000 && a.access_token !== stale;
+  if (usable(auth)) return auth.access_token;
   return withLock(async () => {
     auth = readJson(AUTH);
-    if (auth.access_token && auth.expires_at > Date.now() + 60000) return auth.access_token;
+    if (!auth?.refresh_token) return null;
+    if (usable(auth)) return auth.access_token;
     const meta = await metadata();
     const { status, body } = await http(meta.token_endpoint, {
       method: "POST",
@@ -102,13 +108,21 @@ async function accessToken() {
   });
 }
 
-async function tool(token, name, args, timeout = TIMEOUT) {
+async function tool(token, name, args, timeout = TIMEOUT, retried = false) {
   const { status, body } = await http(`${SERVER}/mcp`, {
     method: "POST",
     headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
   }, timeout);
-  if (status === 401) return { login: true };
+  if (status === 401) {
+    // A 401 never ran the tool, so it is safe to try again with a fresh token.
+    if (!retried) {
+      const fresh = await accessToken({ stale: token });
+      log(`${name} 401, ${fresh ? "retrying with a newer token" : "sign-in needed"}`);
+      if (fresh) return tool(fresh, name, args, timeout, true);
+    }
+    return { login: true };
+  }
   if (status !== 200 || !body?.result) throw new Error(`ubercal answered ${status}`);
   if (body.result.isError) throw new Error(String(body.result.content?.[0]?.text || "ubercal error").slice(0, 200));
   return body.result.structuredContent;
