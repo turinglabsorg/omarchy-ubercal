@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "id": "sebnotseb.ubercal",
+  "name": "ubercal",
+  "version": "1.0.0",
+  "author": "sebnotseb",
+  "description": "Every calendar merged by ubercal: the next event in the bar, the week's agenda on click",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "BarWidget.qml" },
+  "barWidget": { "displayName": "ubercal", "description": "Next event and agenda from ubercal", "category": "Time", "allowMultiple": false, "defaultSection": "center" }
+}

@@ -1,0 +1,15 @@
+{
+  "login": "Connect ubercal",
+  "loginHint": "Click to sign in to ubercal in the browser",
+  "now": "Now · %1",
+  "agenda": "Agenda",
+  "refresh": "Refresh",
+  "today": "Today",
+  "tomorrow": "Tomorrow",
+  "allDay": "All day",
+  "empty": "Nothing in the next 7 days",
+  "stale": "Offline: showing the last copy",
+  "noEventsToday": "No more events today",
+  "startsAt": "at %1",
+  "updated": "Updated %1"
+}

@@ -1,0 +1,15 @@
+{
+  "login": "Collega ubercal",
+  "loginHint": "Clicca per accedere a ubercal nel browser",
+  "now": "Ora · %1",
+  "agenda": "Agenda",
+  "refresh": "Aggiorna",
+  "today": "Oggi",
+  "tomorrow": "Domani",
+  "allDay": "Tutto il giorno",
+  "empty": "Niente nei prossimi 7 giorni",
+  "stale": "Offline: mostro l'ultima copia",
+  "noEventsToday": "Nessun altro evento oggi",
+  "startsAt": "alle %1",
+  "updated": "Aggiornato alle %1"
+}

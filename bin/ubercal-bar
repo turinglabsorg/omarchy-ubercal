@@ -1,0 +1,189 @@
+#!/usr/bin/env node
+// ubercal-bar: connects this computer to ubercal's MCP server and prints the
+// merged calendar as JSON for the Omarchy bar widget (sebnotseb.ubercal).
+//
+//   ubercal-bar login     sign in in the browser (OAuth 2.1, PKCE, loopback)
+//   ubercal-bar events    upcoming events as JSON (refreshes the token)
+//   ubercal-bar sync      ask ubercal to read the calendars again, then events
+//   ubercal-bar logout    forget the tokens on this computer
+import { createHash, randomBytes } from "node:crypto";
+import { createServer } from "node:http";
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+const SERVER = process.env.UBERCAL_URL || "https://ubercal.fluxkit.dev";
+const PORT = 47823;
+const REDIRECT = `http://127.0.0.1:${PORT}/callback`;
+const DAYS = 7;
+const CONFIG = path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config"), "ubercal-bar");
+const CACHE = path.join(process.env.XDG_CACHE_HOME || path.join(os.homedir(), ".cache"), "ubercal-bar");
+const AUTH = path.join(CONFIG, "auth.json");
+const LOCK = path.join(CONFIG, "refresh.lock");
+const LAST = path.join(CACHE, "events.json");
+const TIMEOUT = 20000;
+
+const b64url = (buffer) => buffer.toString("base64url");
+const print = (value) => process.stdout.write(JSON.stringify(value) + "\n");
+
+function readJson(file) {
+  try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { return null; }
+}
+function writePrivate(file, value) {
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  const temp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(temp, JSON.stringify(value), { mode: 0o600 });
+  fs.renameSync(temp, file);
+}
+
+async function http(url, options = {}) {
+  const response = await fetch(url, { ...options, signal: AbortSignal.timeout(TIMEOUT) });
+  const text = await response.text();
+  if (text.length > 4_000_000) throw new Error("response too large");
+  let body = null;
+  try { body = text ? JSON.parse(text) : null; } catch { body = text; }
+  return { status: response.status, body };
+}
+
+async function metadata() {
+  const { status, body } = await http(`${SERVER}/.well-known/oauth-authorization-server`);
+  if (status !== 200 || !body?.token_endpoint) throw new Error("ubercal did not describe its sign-in");
+  return body;
+}
+
+// Refresh tokens rotate and a reused one ends the grant: refresh under a lock.
+async function withLock(run) {
+  fs.mkdirSync(CONFIG, { recursive: true, mode: 0o700 });
+  for (let i = 0; ; i++) {
+    try { fs.mkdirSync(LOCK); break; } catch {
+      try { if (Date.now() - fs.statSync(LOCK).mtimeMs > 60000) { fs.rmdirSync(LOCK); continue; } } catch {}
+      if (i > 150) throw new Error("another ubercal-bar is refreshing");
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
+  }
+  try { return await run(); } finally { try { fs.rmdirSync(LOCK); } catch {} }
+}
+
+async function accessToken() {
+  let auth = readJson(AUTH);
+  if (!auth?.refresh_token) return null;
+  if (auth.access_token && auth.expires_at > Date.now() + 60000) return auth.access_token;
+  return withLock(async () => {
+    auth = readJson(AUTH);
+    if (auth.access_token && auth.expires_at > Date.now() + 60000) return auth.access_token;
+    const meta = await metadata();
+    const { status, body } = await http(meta.token_endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: auth.refresh_token, client_id: auth.client_id }),
+    });
+    if (status === 400 && body?.error === "invalid_grant") { writePrivate(AUTH, { client_id: auth.client_id }); return null; }
+    if (status !== 200 || !body?.access_token) throw new Error(`ubercal refused the refresh (${status})`);
+    writePrivate(AUTH, { client_id: auth.client_id, access_token: body.access_token, refresh_token: body.refresh_token, expires_at: Date.now() + body.expires_in * 1000 });
+    return body.access_token;
+  });
+}
+
+async function tool(token, name, args) {
+  const { status, body } = await http(`${SERVER}/mcp`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
+  });
+  if (status === 401) return { login: true };
+  if (status !== 200 || !body?.result) throw new Error(`ubercal answered ${status}`);
+  if (body.result.isError) throw new Error(String(body.result.content?.[0]?.text || "ubercal error").slice(0, 200));
+  return body.result.structuredContent;
+}
+
+const pad = (n) => String(n).padStart(2, "0");
+const localDate = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+function instant(value, allDay) {
+  if (/^\d{4}-\d{2}-\d{2}$/.test(value)) { const [y, m, d] = value.split("-").map(Number); return new Date(y, m - 1, d).getTime(); }
+  return Date.parse(value);
+}
+const clip = (value, n) => String(value || "").replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, n);
+
+async function events({ sync = false } = {}) {
+  const token = await accessToken();
+  if (!token) return print({ ok: false, reason: "login" });
+  if (sync) { const done = await tool(token, "sync_now", {}); if (done?.login) return print({ ok: false, reason: "login" }); }
+  const zone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+  const today = new Date(); today.setHours(0, 0, 0, 0);
+  const until = new Date(today); until.setDate(until.getDate() + DAYS);
+  const result = await tool(token, "list_events", { from: localDate(today), to: localDate(until), time_zone: zone, max: 400 });
+  if (result?.login) return print({ ok: false, reason: "login" });
+  const list = (result?.events || []).filter((e) => !e.free).map((e) => ({
+    title: clip(e.title, 200) || "(senza titolo)",
+    start: instant(e.start, e.all_day),
+    end: instant(e.end, e.all_day),
+    allDay: Boolean(e.all_day),
+    calendar: clip(e.calendar, 80),
+    location: clip(e.location, 160),
+    tentative: Boolean(e.tentative),
+  })).filter((e) => Number.isFinite(e.start) && Number.isFinite(e.end));
+  const out = { ok: true, at: Date.now(), events: list };
+  writePrivate(LAST, out);
+  print(out);
+}
+
+async function login() {
+  const meta = await metadata();
+  let auth = readJson(AUTH) || {};
+  if (!auth.client_id) {
+    const { status, body } = await http(meta.registration_endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ client_name: "Omarchy bar", redirect_uris: [REDIRECT], token_endpoint_auth_method: "none", grant_types: ["authorization_code", "refresh_token"], response_types: ["code"] }),
+    });
+    if (status >= 300 || !body?.client_id) throw new Error(`registration failed (${status})`);
+    auth = { client_id: body.client_id };
+    writePrivate(AUTH, auth);
+  }
+  const verifier = b64url(randomBytes(48));
+  const state = b64url(randomBytes(24));
+  const challenge = b64url(createHash("sha256").update(verifier).digest());
+  const url = new URL(meta.authorization_endpoint);
+  for (const [k, v] of Object.entries({ response_type: "code", client_id: auth.client_id, redirect_uri: REDIRECT, code_challenge: challenge, code_challenge_method: "S256", state, scope: "calendar", resource: `${SERVER}/mcp` })) url.searchParams.set(k, v);
+
+  const code = await new Promise((resolve, reject) => {
+    const page = (res, text) => { res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }); res.end(`<!doctype html><meta charset="utf-8"><title>ubercal</title><body style="font:16px system-ui;padding:3em">${text}</body>`); };
+    const server = createServer((req, res) => {
+      const got = new URL(req.url, REDIRECT);
+      if (got.pathname !== "/callback") { res.writeHead(404); return res.end(); }
+      if (got.searchParams.get("state") !== state) return page(res, "Richiesta non valida.");
+      server.close();
+      clearTimeout(timer);
+      if (got.searchParams.get("error")) { page(res, "Accesso annullato."); return reject(new Error(got.searchParams.get("error"))); }
+      page(res, "ubercal è collegato alla barra di Omarchy. Puoi chiudere questa pagina.");
+      resolve(got.searchParams.get("code"));
+    });
+    const timer = setTimeout(() => { server.close(); reject(new Error("timed out")); }, 5 * 60000);
+    server.on("error", reject);
+    server.listen(PORT, "127.0.0.1", () => spawn("xdg-open", [url.toString()], { stdio: "ignore", detached: true }).unref());
+  });
+
+  const { status, body } = await http(meta.token_endpoint, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ grant_type: "authorization_code", code, redirect_uri: REDIRECT, client_id: auth.client_id, code_verifier: verifier }),
+  });
+  if (status !== 200 || !body?.access_token) throw new Error(`token exchange failed (${status})`);
+  writePrivate(AUTH, { client_id: auth.client_id, access_token: body.access_token, refresh_token: body.refresh_token, expires_at: Date.now() + body.expires_in * 1000 });
+  spawn("omarchy-shell", ["sebnotseb.ubercal", "refresh"], { stdio: "ignore", detached: true }).unref();
+  console.log("ubercal: connected");
+}
+
+const command = process.argv[2] || "events";
+try {
+  if (command === "login") await login();
+  else if (command === "logout") { fs.rmSync(AUTH, { force: true }); fs.rmSync(LAST, { force: true }); console.log("ubercal: signed out"); }
+  else if (command === "events" || command === "sync") await events({ sync: command === "sync" });
+  else { console.error("usage: ubercal-bar login|events|sync|logout"); process.exit(2); }
+} catch (error) {
+  if (command === "events" || command === "sync") {
+    const last = readJson(LAST);
+    print(last ? { ...last, stale: true, error: String(error.message).slice(0, 200) } : { ok: false, reason: "error", error: String(error.message).slice(0, 200) });
+  } else { console.error(`ubercal: ${error.message}`); process.exit(1); }
+}

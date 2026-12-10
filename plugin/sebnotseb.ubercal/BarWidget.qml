@@ -1,0 +1,283 @@
+import QtQuick
+import Quickshell
+import Quickshell.Io
+import qs.Commons
+import qs.Commons as Commons
+import qs.Ui
+
+// The merged ubercal calendar in the bar: the next event (or the one running
+// now) as a label, the next seven days as a card on click, and a notification
+// ten minutes before each timed event. Data comes from ~/.local/bin/ubercal-bar,
+// which talks to ubercal's MCP server.
+BarWidget {
+  id: root
+  moduleName: "sebnotseb.ubercal"
+  implicitWidth: button.implicitWidth
+  implicitHeight: button.implicitHeight
+
+  property var events: []
+  property bool needsLogin: false
+  property bool stale: false
+  property double updatedAt: 0
+  property double now: Date.now()
+  property bool popupOpen: false
+  property bool refreshPending: false
+  property string pendingCommand: "events"
+  property var notified: ({})
+
+  readonly property string helper: Quickshell.env("HOME") + "/.local/bin/ubercal-bar"
+  readonly property var locale: Qt.locale(Commons.I18n.formatLocale)
+
+  Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
+
+  function close() { popupOpen = false }
+
+  function refresh(sync) {
+    pendingCommand = sync ? "sync" : (pendingCommand === "sync" && refreshPending ? "sync" : "events")
+    if (proc.running) { refreshPending = true; return }
+    proc.command = [helper, pendingCommand]
+    proc.running = true
+  }
+
+  function load(text) {
+    var data
+    try { data = JSON.parse(text) } catch (e) { return }
+    if (!data) return
+    needsLogin = data.ok === false && data.reason === "login"
+    if (data.ok) {
+      events = Array.isArray(data.events) ? data.events.slice(0, 400) : []
+      stale = !!data.stale
+      updatedAt = Number(data.at) || 0
+    }
+  }
+
+  function hhmm(ms) { return new Date(ms).toLocaleTimeString(locale, "HH:mm") }
+
+  function dayStart(ms) { var d = new Date(ms); d.setHours(0, 0, 0, 0); return d.getTime() }
+
+  // The event running now (timed, not all-day), else the next one today.
+  readonly property var current: {
+    var t = now, endOfDay = dayStart(t) + 86400000
+    var running = null, next = null
+    for (var i = 0; i < events.length; i++) {
+      var e = events[i]
+      if (e.allDay || e.end <= t) continue
+      if (e.start <= t) { if (!running) running = e }
+      else if (e.start < endOfDay && (!next || e.start < next.start)) next = e
+    }
+    return running ? { event: running, running: true } : (next ? { event: next, running: false } : null)
+  }
+
+  function shorten(text, n) { return text.length > n ? text.slice(0, n - 1) + "…" : text }
+
+  readonly property string label: {
+    if (needsLogin) return "󰃭"
+    if (!current) return "󰃭"
+    var e = current.event
+    if (current.running) return "󰃭 " + strings.t("now").arg(shorten(e.title, 30))
+    return "󰃭 " + hhmm(e.start) + " " + shorten(e.title, 30)
+  }
+
+  // Days with their events, for the card.
+  readonly property var days: {
+    var groups = [], byDay = {}, today = dayStart(now)
+    for (var i = 0; i < events.length; i++) {
+      var e = events[i]
+      if (e.end <= now && !e.allDay) continue
+      if (e.allDay && e.end <= today) continue
+      var key = Math.max(dayStart(e.start), today)
+      if (!byDay[key]) { byDay[key] = { day: key, items: [] }; groups.push(byDay[key]) }
+      byDay[key].items.push(e)
+    }
+    groups.sort(function(a, b) { return a.day - b.day })
+    for (var g = 0; g < groups.length; g++)
+      groups[g].items.sort(function(a, b) { return (b.allDay - a.allDay) || (a.start - b.start) })
+    return groups
+  }
+
+  function dayName(ms) {
+    var today = dayStart(now)
+    if (ms === today) return strings.t("today")
+    if (ms === today + 86400000) return strings.t("tomorrow")
+    var s = new Date(ms).toLocaleDateString(locale, "dddd d MMMM")
+    return s.charAt(0).toUpperCase() + s.slice(1)
+  }
+
+  function notifyDue() {
+    var seen = notified, changed = false
+    for (var i = 0; i < events.length; i++) {
+      var e = events[i]
+      if (e.allDay) continue
+      var lead = e.start - now
+      var key = e.start + "|" + e.title
+      if (lead > 0 && lead <= 600000 && !seen[key]) {
+        seen[key] = true; changed = true
+        var body = strings.t("startsAt").arg(hhmm(e.start)) + (e.location ? " · " + e.location : "")
+        Quickshell.execDetached(["notify-send", "-a", "ubercal", "-i", "x-office-calendar", e.title, body])
+      }
+    }
+    if (changed) notified = seen
+  }
+
+  ShellIpc {
+    target: "sebnotseb.ubercal"
+    function refresh(): void { root.refresh(false) }
+    function sync(): void { root.refresh(true) }
+  }
+
+  Process {
+    id: proc
+    stdout: StdioCollector { id: out }
+    onExited: {
+      root.load(out.text)
+      if (root.refreshPending) { root.refreshPending = false; Qt.callLater(function() { root.refresh(root.pendingCommand === "sync") }) }
+    }
+  }
+
+  // Every five minutes, ubercal's own pace; the clock ticks every 30 seconds.
+  Timer { interval: 300000; running: true; repeat: true; triggeredOnStart: true; onTriggered: root.refresh(false) }
+  Timer {
+    interval: 30000; running: true; repeat: true
+    onTriggered: { root.now = Date.now(); root.notifyDue() }
+  }
+
+  WidgetButton {
+    id: button
+    anchors.fill: parent
+    bar: root.bar
+    text: root.label
+    tooltipText: root.needsLogin ? strings.t("loginHint") : (root.current ? root.current.event.title : strings.t("noEventsToday"))
+    onPressed: function(mouseButton) {
+      if (root.needsLogin) { Quickshell.execDetached([root.helper, "login"]); return }
+      if (mouseButton === Qt.RightButton) { root.refresh(true); return }
+      root.popupOpen = !root.popupOpen
+      if (root.popupOpen) root.refresh(true)
+    }
+  }
+
+  PopupCard {
+    id: popup
+    anchorItem: root
+    bar: root.bar
+    owner: root
+    open: root.popupOpen
+    contentWidth: popup.fittedContentWidth(Style.space(340))
+    contentHeight: popup.fittedContentHeight(Math.min(column.implicitHeight, Style.space(560)))
+
+    Flickable {
+      anchors.fill: parent
+      contentHeight: column.implicitHeight
+      clip: true
+      boundsBehavior: Flickable.StopAtBounds
+
+      Column {
+        id: column
+        width: parent.width
+        spacing: Style.space(8)
+
+        Row {
+          width: parent.width
+          Text {
+            width: parent.width - refreshLabel.width
+            textFormat: Text.PlainText
+            text: strings.t("agenda")
+            color: Commons.Color.popups.text
+            font.family: Style.font.family
+            font.pixelSize: Style.font.subtitle
+            font.bold: true
+          }
+          Text {
+            id: refreshLabel
+            textFormat: Text.PlainText
+            text: proc.running ? "…" : "󰑐 " + strings.t("refresh")
+            color: Commons.Color.accent
+            font.family: Style.font.family
+            font.pixelSize: Style.font.bodySmall
+            MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.refresh(true) }
+          }
+        }
+
+        Text {
+          visible: root.stale || root.updatedAt > 0
+          textFormat: Text.PlainText
+          text: root.stale ? strings.t("stale") : strings.t("updated").arg(root.hhmm(root.updatedAt))
+          color: Commons.Color.popups.text
+          opacity: 0.55
+          font.family: Style.font.family
+          font.pixelSize: Style.font.caption
+        }
+
+        Text {
+          visible: root.days.length === 0
+          textFormat: Text.PlainText
+          text: strings.t("empty")
+          color: Commons.Color.popups.text
+          opacity: 0.7
+          font.family: Style.font.family
+          font.pixelSize: Style.font.body
+        }
+
+        Repeater {
+          model: root.days
+          delegate: Column {
+            required property var modelData
+            width: column.width
+            spacing: Style.space(4)
+
+            Text {
+              textFormat: Text.PlainText
+              text: root.dayName(modelData.day)
+              color: Commons.Color.accent
+              font.family: Style.font.family
+              font.pixelSize: Style.font.bodySmall
+              font.bold: true
+              topPadding: Style.space(4)
+            }
+
+            Repeater {
+              model: modelData.items
+              delegate: Row {
+                required property var modelData
+                width: column.width
+                spacing: Style.space(10)
+                opacity: modelData.tentative ? 0.6 : 1
+
+                Text {
+                  width: Style.space(78)
+                  textFormat: Text.PlainText
+                  text: modelData.allDay ? strings.t("allDay") : root.hhmm(modelData.start) + "–" + root.hhmm(modelData.end)
+                  color: Commons.Color.popups.text
+                  opacity: 0.7
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.bodySmall
+                }
+                Column {
+                  width: parent.width - Style.space(88)
+                  Text {
+                    width: parent.width
+                    elide: Text.ElideRight
+                    textFormat: Text.PlainText
+                    text: modelData.title
+                    color: Commons.Color.popups.text
+                    font.family: Style.font.family
+                    font.pixelSize: Style.font.body
+                  }
+                  Text {
+                    width: parent.width
+                    elide: Text.ElideRight
+                    textFormat: Text.PlainText
+                    text: modelData.calendar + (modelData.location ? " · " + modelData.location : "")
+                    color: Commons.Color.popups.text
+                    opacity: 0.5
+                    font.family: Style.font.family
+                    font.pixelSize: Style.font.caption
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
