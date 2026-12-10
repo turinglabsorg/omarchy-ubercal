@@ -208,6 +208,12 @@ BarWidget {
 
   property Item loadedField: null
 
+  // The time column is as wide as its widest label ("Tutto il giorno" or a
+  // time range), so a title never runs under it.
+  TextMetrics { id: allDayMetrics; font.family: Style.font.family; font.pixelSize: Style.font.bodySmall; text: strings.t("allDay") }
+  TextMetrics { id: rangeMetrics; font.family: Style.font.family; font.pixelSize: Style.font.bodySmall; text: "00:00–00:00" }
+  readonly property real timeColumn: Math.ceil(Math.max(allDayMetrics.advanceWidth, rangeMetrics.advanceWidth)) + Style.space(4)
+
   // Start from the last copy at once: reading ubercal takes seconds, and the
   // widget is rebuilt on every shell restart, wake and plugin reload.
   Process {
@@ -362,7 +368,7 @@ BarWidget {
                 opacity: modelData.tentative ? 0.6 : 1
 
                 Text {
-                  width: Style.space(78)
+                  width: root.timeColumn
                   textFormat: Text.PlainText
                   text: modelData.allDay ? strings.t("allDay") : root.hhmm(modelData.start) + "–" + root.hhmm(modelData.end)
                   color: Commons.Color.popups.text
@@ -371,7 +377,7 @@ BarWidget {
                   font.pixelSize: Style.font.bodySmall
                 }
                 Column {
-                  width: parent.width - Style.space(88)
+                  width: parent.width - root.timeColumn - Style.space(10)
                   Text {
                     width: parent.width
                     elide: Text.ElideRight
