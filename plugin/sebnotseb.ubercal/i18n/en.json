@@ -11,5 +11,9 @@
   "stale": "Offline: showing the last copy",
   "noEventsToday": "No more events today",
   "startsAt": "at %1",
-  "updated": "Updated %1"
+  "updated": "Updated %1",
+  "placeholder": "New event: tomorrow 15:00 Call with Andy 1h",
+  "adding": "Adding…",
+  "added": "Added: %1",
+  "addFailed": "Not added: %1"
 }

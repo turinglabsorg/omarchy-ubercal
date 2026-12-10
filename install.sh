@@ -10,6 +10,14 @@ mkdir -p "$dest"
 cp -r "$here/plugin/sebnotseb.ubercal/." "$dest/"
 omarchy plugin validate "$dest"
 omarchy-shell shell rescanPlugins >/dev/null 2>&1 || true
-jq -e '.bar.layout | .. | objects | select(.id? == "sebnotseb.ubercal")' "$HOME/.config/omarchy/shell.json" >/dev/null 2>&1 \
-  || omarchy bar put sebnotseb.ubercal --section center
+# The widget is the bar's clock: it takes omarchy.clock's place and format.
+cfg="$HOME/.config/omarchy/shell.json"
+if ! jq -e '.bar.layout | .. | objects | select(.id? == "sebnotseb.ubercal")' "$cfg" >/dev/null 2>&1; then
+  if jq -e '.bar.layout.center | map(.id) | index("omarchy.clock")' "$cfg" >/dev/null 2>&1; then
+    cp "$cfg" "$cfg.bak.$(date +%s)"
+    jq '.bar.layout.center |= map(if .id == "omarchy.clock" then {id: "sebnotseb.ubercal", format: "HH:mm"} else . end)' "$cfg" > "$cfg.tmp" && mv "$cfg.tmp" "$cfg"
+  else
+    omarchy bar put sebnotseb.ubercal --section center
+  fi
+fi
 "$HOME/.local/bin/ubercal-bar" events | grep -q '"reason":"login"' && "$HOME/.local/bin/ubercal-bar" login || true

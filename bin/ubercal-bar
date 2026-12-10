@@ -6,6 +6,12 @@
 //   ubercal-bar events    upcoming events as JSON (refreshes the token)
 //   ubercal-bar sync      ask ubercal to read the calendars again, then events
 //   ubercal-bar logout    forget the tokens on this computer
+//   ubercal-bar parse "<text>"   how a quick-add line is read, as JSON
+//   ubercal-bar add "<text>"     add it to the Google calendar, then events
+//
+// Quick-add lines: [oggi|domani|dopodomani|lun…dom|12/12[/2026]] [15:00[-16:30]]
+// title [30m|1h|1h30]. Without a time the event lasts the whole day; without a
+// day it is today; without an end or duration it lasts an hour.
 import { createHash, randomBytes } from "node:crypto";
 import { createServer } from "node:http";
 import { spawn } from "node:child_process";
@@ -105,7 +111,66 @@ function instant(value, allDay) {
 }
 const clip = (value, n) => String(value || "").replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, n);
 
-async function events({ sync = false } = {}) {
+
+const WEEKDAYS = [["dom", "domenica", "sun", "sunday"], ["lun", "lunedi", "lunedì", "mon", "monday"], ["mar", "martedi", "martedì", "tue", "tuesday"],
+  ["mer", "mercoledi", "mercoledì", "wed", "wednesday"], ["gio", "giovedi", "giovedì", "thu", "thursday"], ["ven", "venerdi", "venerdì", "fri", "friday"], ["sab", "sabato", "sat", "saturday"]];
+const fmt = (d) => `${localDate(d)}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+
+export function parseQuick(text, now = new Date()) {
+  let rest = ` ${String(text).replace(/\s+/g, " ").trim()} `;
+  const take = (re) => { const m = re.exec(rest); if (m) rest = rest.slice(0, m.index) + " " + rest.slice(m.index + m[0].length); return m; };
+  const day = new Date(now); day.setHours(0, 0, 0, 0);
+  let m;
+  if ((m = take(/ (?:il )?(\d{1,2})[\/.](\d{1,2})(?:[\/.](\d{2,4}))? /i))) {
+    let year = m[3] ? Number(m[3].length === 2 ? "20" + m[3] : m[3]) : day.getFullYear();
+    const d = new Date(year, Number(m[2]) - 1, Number(m[1]));
+    if (!m[3] && d < day) d.setFullYear(year + 1);
+    day.setTime(d.getTime());
+  } else if ((m = take(/ (\d{4})-(\d{2})-(\d{2}) /))) day.setTime(new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])).getTime());
+  else if (take(/ (?:dopodomani|day after tomorrow) /i)) day.setDate(day.getDate() + 2);
+  else if (take(/ (?:domani|tomorrow) /i)) day.setDate(day.getDate() + 1);
+  else if (take(/ (?:oggi|today) /i)) {}
+  else {
+    const names = WEEKDAYS.flat().sort((a, b) => b.length - a.length).join("|");
+    if ((m = take(new RegExp(` (?:(?:il|la|next|prossim[oa]) )?(${names}) `, "i")))) {
+      const want = WEEKDAYS.findIndex((list) => list.includes(m[1].toLowerCase()));
+      let ahead = (want - day.getDay() + 7) % 7; if (ahead === 0) ahead = 7;
+      day.setDate(day.getDate() + ahead);
+    }
+  }
+  const time = (h, min) => { const d = new Date(day); d.setHours(Number(h), Number(min || 0), 0, 0); return d; };
+  let start = null, end = null;
+  if ((m = take(/ (?:dalle |alle |at |from )?(\d{1,2})(?:[:.](\d{2}))?\s*(?:-|–|alle|to)\s*(\d{1,2})(?:[:.](\d{2}))? /i)) && Number(m[1]) < 24 && Number(m[3]) < 24) {
+    start = time(m[1], m[2]); end = time(m[3], m[4]); if (end <= start) end.setDate(end.getDate() + 1);
+  } else if ((m = take(/ (?:alle |at |ore )?(\d{1,2})[:.](\d{2}) /i)) || (m = take(/ (?:alle|at|ore) (\d{1,2}) /i))) {
+    if (Number(m[1]) < 24) start = time(m[1], m[2]);
+  }
+  if ((m = take(/ (?:per )?(\d+(?:[.,]\d+)?)\s*(h|ore|ora|hours?)(?:\s*(\d{1,2}))? /i)) || (m = take(/ (?:per )?(\d+)\s*(m|min|minuti|minutes?) /i))) {
+    const minutes = /^m/i.test(m[2]) ? Number(m[1]) : Number(m[1].replace(",", ".")) * 60 + Number(m[3] || 0);
+    if (start && !end) end = new Date(start.getTime() + minutes * 60000);
+  }
+  const title = rest.replace(/\s+/g, " ").trim().replace(/^[-–:,]\s*/, "");
+  if (start) {
+    if (!end) end = new Date(start.getTime() + 3600000);
+    return { title, allDay: false, start: fmt(start), end: fmt(end), startMs: start.getTime(), endMs: end.getTime() };
+  }
+  const next = new Date(day); next.setDate(next.getDate() + 1);
+  return { title, allDay: true, start: localDate(day), end: localDate(next), startMs: day.getTime(), endMs: next.getTime() };
+}
+
+async function add(text) {
+  const parsed = parseQuick(text);
+  if (!parsed.title) throw new Error("manca il titolo");
+  const token = await accessToken();
+  if (!token) return print({ ok: false, reason: "login" });
+  const zone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+  const made = await tool(token, "create_event", { title: parsed.title.slice(0, 500), start: parsed.start, end: parsed.end, time_zone: zone });
+  if (made?.login) return print({ ok: false, reason: "login" });
+  await tool(token, "sync_now", {}).catch(() => {});
+  return events({ added: parsed });
+}
+
+async function events({ sync = false, added = null } = {}) {
   const token = await accessToken();
   if (!token) return print({ ok: false, reason: "login" });
   if (sync) { const done = await tool(token, "sync_now", {}); if (done?.login) return print({ ok: false, reason: "login" }); }
@@ -125,6 +190,7 @@ async function events({ sync = false } = {}) {
   })).filter((e) => Number.isFinite(e.start) && Number.isFinite(e.end));
   const out = { ok: true, at: Date.now(), events: list };
   writePrivate(LAST, out);
+  if (added) return print({ ...out, added });
   print(out);
 }
 
@@ -180,9 +246,12 @@ try {
   if (command === "login") await login();
   else if (command === "logout") { fs.rmSync(AUTH, { force: true }); fs.rmSync(LAST, { force: true }); console.log("ubercal: signed out"); }
   else if (command === "events" || command === "sync") await events({ sync: command === "sync" });
-  else { console.error("usage: ubercal-bar login|events|sync|logout"); process.exit(2); }
+  else if (command === "parse") print(parseQuick(process.argv.slice(3).join(" ")));
+  else if (command === "add") await add(process.argv.slice(3).join(" "));
+  else { console.error("usage: ubercal-bar login|events|sync|parse|add|logout"); process.exit(2); }
 } catch (error) {
-  if (command === "events" || command === "sync") {
+  if (command === "add") print({ ok: false, reason: "add", error: String(error.message).slice(0, 200) });
+  else if (command === "events" || command === "sync") {
     const last = readJson(LAST);
     print(last ? { ...last, stale: true, error: String(error.message).slice(0, 200) } : { ok: false, reason: "error", error: String(error.message).slice(0, 200) });
   } else { console.error(`ubercal: ${error.message}`); process.exit(1); }

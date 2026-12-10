@@ -24,6 +24,10 @@ BarWidget {
   property bool refreshPending: false
   property string pendingCommand: "events"
   property var notified: ({})
+  property string draft: ""
+  property var preview: null
+  property string addStatus: ""
+  property bool addFailed: false
 
   readonly property string helper: Quickshell.env("HOME") + "/.local/bin/ubercal-bar"
   readonly property var locale: Qt.locale(Commons.I18n.formatLocale)
@@ -51,6 +55,21 @@ BarWidget {
     }
   }
 
+  function previewText(p) {
+    if (!p || !p.title) return ""
+    var d = new Date(p.startMs), day = dayName(dayStart(p.startMs))
+    var when = p.allDay ? day + ", " + strings.t("allDay").toLowerCase() : day + ", " + hhmm(p.startMs) + "–" + hhmm(p.endMs)
+    return "→ " + when + " · " + p.title
+  }
+
+  function addDraft() {
+    var text = draft.trim()
+    if (!text || adder.running) return
+    addStatus = strings.t("adding"); addFailed = false
+    adder.command = [helper, "add", text]
+    adder.running = true
+  }
+
   function hhmm(ms) { return new Date(ms).toLocaleTimeString(locale, "HH:mm") }
 
   function dayStart(ms) { var d = new Date(ms); d.setHours(0, 0, 0, 0); return d.getTime() }
@@ -70,12 +89,22 @@ BarWidget {
 
   function shorten(text, n) { return text.length > n ? text.slice(0, n - 1) + "…" : text }
 
-  readonly property string label: {
-    if (needsLogin) return "󰃭"
-    if (!current) return "󰃭"
+  // The bar's only clock: the time in the format shell.json gives this
+  // widget (like omarchy.clock's), then the event running or coming next.
+  readonly property string clockFormat: setting("format", "HH:mm")
+  readonly property string clockText: clock.date.toLocaleTimeString(locale, clockFormat)
+  readonly property string eventText: {
+    if (needsLogin || !current) return ""
     var e = current.event
-    if (current.running) return "󰃭 " + strings.t("now").arg(shorten(e.title, 30))
-    return "󰃭 " + hhmm(e.start) + " " + shorten(e.title, 30)
+    if (current.running) return strings.t("now").arg(shorten(e.title, 30))
+    return hhmm(e.start) + " " + shorten(e.title, 30)
+  }
+  readonly property string label: eventText && !vertical ? clockText + "  ·  " + eventText : clockText
+
+  SystemClock {
+    id: clock
+    precision: SystemClock.Minutes
+    onDateChanged: { root.now = Date.now(); root.notifyDue() }
   }
 
   // Days with their events, for the card.
@@ -123,6 +152,7 @@ BarWidget {
     target: "sebnotseb.ubercal"
     function refresh(): void { root.refresh(false) }
     function sync(): void { root.refresh(true) }
+    function toggle(): void { root.popupOpen = !root.popupOpen; if (root.popupOpen) root.refresh(true) }
   }
 
   Process {
@@ -133,6 +163,37 @@ BarWidget {
       if (root.refreshPending) { root.refreshPending = false; Qt.callLater(function() { root.refresh(root.pendingCommand === "sync") }) }
     }
   }
+
+  Timer { id: parseDelay; interval: 200; onTriggered: { if (root.draft.trim()) { parser.command = [root.helper, "parse", root.draft]; parser.running = true } else root.preview = null } }
+  onDraftChanged: { addStatus = ""; parseDelay.restart() }
+
+  Process {
+    id: parser
+    stdout: StdioCollector { id: parsed; onStreamFinished: { try { root.preview = JSON.parse(parsed.text) } catch (e) { root.preview = null } } }
+  }
+
+  Process {
+    id: adder
+    stdout: StdioCollector {
+      id: added
+      onStreamFinished: {
+        var data = null
+        try { data = JSON.parse(added.text) } catch (e) {}
+        if (data && data.ok && data.added) {
+          root.load(added.text)
+          root.addStatus = strings.t("added").arg(root.previewText(data.added).replace(/^→ /, ""))
+          root.addFailed = false
+          root.draft = ""
+          if (root.loadedField) root.loadedField.text = ""
+        } else {
+          root.addStatus = strings.t("addFailed").arg(data && data.error ? data.error : "?")
+          root.addFailed = true
+        }
+      }
+    }
+  }
+
+  property Item loadedField: null
 
   // Every five minutes, ubercal's own pace; the clock ticks every 30 seconds.
   Timer { interval: 300000; running: true; repeat: true; triggeredOnStart: true; onTriggered: root.refresh(false) }
@@ -155,14 +216,15 @@ BarWidget {
     }
   }
 
-  PopupCard {
+  KeyboardPanel {
     id: popup
     anchorItem: root
     bar: root.bar
     owner: root
     open: root.popupOpen
-    contentWidth: popup.fittedContentWidth(Style.space(340))
-    contentHeight: popup.fittedContentHeight(Math.min(column.implicitHeight, Style.space(560)))
+    focusTarget: field
+    contentWidth: popup.fittedContentWidth(Style.space(360))
+    contentHeight: popup.fittedContentHeight(Math.min(column.implicitHeight, Style.space(600)))
 
     Flickable {
       anchors.fill: parent
@@ -195,6 +257,30 @@ BarWidget {
             font.pixelSize: Style.font.bodySmall
             MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.refresh(true) }
           }
+        }
+
+        TextField {
+          id: field
+          width: parent.width
+          placeholderText: strings.t("placeholder")
+          font.family: Style.font.family
+          font.pixelSize: Style.font.body
+          onTextChanged: root.draft = text
+          onAccepted: root.addDraft()
+          Component.onCompleted: root.loadedField = field
+          Keys.onEscapePressed: root.close()
+        }
+
+        Text {
+          width: parent.width
+          visible: text !== ""
+          wrapMode: Text.Wrap
+          textFormat: Text.PlainText
+          text: root.addStatus !== "" ? root.addStatus : (root.draft.trim() ? root.previewText(root.preview) : "")
+          color: root.addFailed ? Commons.Color.urgent : Commons.Color.popups.text
+          opacity: root.addStatus !== "" ? 1 : 0.7
+          font.family: Style.font.family
+          font.pixelSize: Style.font.bodySmall
         }
 
         Text {
@@ -266,7 +352,7 @@ BarWidget {
                     width: parent.width
                     elide: Text.ElideRight
                     textFormat: Text.PlainText
-                    text: modelData.calendar + (modelData.location ? " · " + modelData.location : "")
+                    text: String(modelData.calendar).replace(/ \(.*\)$/, "") + (modelData.location ? " · " + modelData.location : "")
                     color: Commons.Color.popups.text
                     opacity: 0.5
                     font.family: Style.font.family

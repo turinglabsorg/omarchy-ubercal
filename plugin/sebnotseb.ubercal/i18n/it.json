@@ -11,5 +11,9 @@
   "stale": "Offline: mostro l'ultima copia",
   "noEventsToday": "Nessun altro evento oggi",
   "startsAt": "alle %1",
-  "updated": "Aggiornato alle %1"
+  "updated": "Aggiornato alle %1",
+  "placeholder": "Nuovo evento: domani 15:00 Call con Andy 1h",
+  "adding": "Aggiungo…",
+  "added": "Aggiunto: %1",
+  "addFailed": "Non aggiunto: %1"
 }
