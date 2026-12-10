@@ -36,6 +36,19 @@ BarWidget {
 
   function close() { popupOpen = false }
 
+  // An IPC target routes to one instance; relay to every live one.
+  function peers() {
+    var items = bar && typeof bar.moduleWidgets === "function" ? bar.moduleWidgets(moduleName) : [root]
+    return items.filter(function(w) { return w && typeof w.togglePanel === "function" })
+  }
+  function togglePanel() { popupOpen = !popupOpen; if (popupOpen) refresh(true) }
+  function quickAdd(text) {
+    popupOpen = true
+    if (loadedField) loadedField.text = text
+    draft = text
+    addDraft()
+  }
+
   function refresh(sync) {
     pendingCommand = sync ? "sync" : (pendingCommand === "sync" && refreshPending ? "sync" : "events")
     if (proc.running) { refreshPending = true; return }
@@ -149,10 +162,11 @@ BarWidget {
   }
 
   ShellIpc {
-    target: "sebnotseb.ubercal"
+    target: "ubercal"
     function refresh(): void { root.refresh(false) }
     function sync(): void { root.refresh(true) }
-    function toggle(): void { root.popupOpen = !root.popupOpen; if (root.popupOpen) root.refresh(true) }
+    function add(text: string): void { root.peers().forEach(function(w) { w.quickAdd(text) }) }
+    function toggle(): void { root.peers().forEach(function(w) { w.togglePanel() }) }
   }
 
   Process {
@@ -240,13 +254,23 @@ BarWidget {
         Row {
           width: parent.width
           Text {
-            width: parent.width - refreshLabel.width
+            width: parent.width - refreshLabel.width - calendarLabel.width - Style.space(12)
             textFormat: Text.PlainText
             text: strings.t("agenda")
             color: Commons.Color.popups.text
             font.family: Style.font.family
             font.pixelSize: Style.font.subtitle
             font.bold: true
+          }
+          Text {
+            id: calendarLabel
+            rightPadding: Style.space(12)
+            textFormat: Text.PlainText
+            text: "󰸗 " + strings.t("openCalendar")
+            color: Commons.Color.accent
+            font.family: Style.font.family
+            font.pixelSize: Style.font.bodySmall
+            MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: { root.close(); Quickshell.execDetached(["omarchy-shell", "ubercal-calendar", "open"]) } }
           }
           Text {
             id: refreshLabel
@@ -266,7 +290,8 @@ BarWidget {
           font.family: Style.font.family
           font.pixelSize: Style.font.body
           onTextChanged: root.draft = text
-          onAccepted: root.addDraft()
+          Keys.onReturnPressed: function(event) { event.accepted = true; root.addDraft() }
+          Keys.onEnterPressed: function(event) { event.accepted = true; root.addDraft() }
           Component.onCompleted: root.loadedField = field
           Keys.onEscapePressed: root.close()
         }

@@ -10,6 +10,7 @@ mkdir -p "$dest"
 cp -r "$here/plugin/sebnotseb.ubercal/." "$dest/"
 omarchy plugin validate "$dest"
 omarchy-shell shell rescanPlugins >/dev/null 2>&1 || true
+omarchy plugin enable sebnotseb.ubercal >/dev/null 2>&1 || true
 # The widget is the bar's clock: it takes omarchy.clock's place and format.
 cfg="$HOME/.config/omarchy/shell.json"
 if ! jq -e '.bar.layout | .. | objects | select(.id? == "sebnotseb.ubercal")' "$cfg" >/dev/null 2>&1; then

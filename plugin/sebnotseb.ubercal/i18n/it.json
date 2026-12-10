@@ -15,5 +15,11 @@
   "placeholder": "Nuovo evento: domani 15:00 Call con Andy 1h",
   "adding": "Aggiungo…",
   "added": "Aggiunto: %1",
-  "addFailed": "Non aggiunto: %1"
+  "addFailed": "Non aggiunto: %1",
+  "month": "Mese",
+  "week": "Settimana",
+  "day": "Giorno",
+  "more": "+%1 altri",
+  "openCalendar": "Calendario",
+  "calendarKeys": "← → sposta · T oggi · M mese · S settimana · G giorno · R aggiorna · Esc chiudi"
 }

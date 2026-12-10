@@ -4,8 +4,21 @@
   "name": "ubercal",
   "version": "1.0.0",
   "author": "sebnotseb",
-  "description": "Every calendar merged by ubercal: the next event in the bar, the week's agenda on click",
-  "kinds": ["bar-widget"],
-  "entryPoints": { "barWidget": "BarWidget.qml" },
-  "barWidget": { "displayName": "ubercal", "description": "Next event and agenda from ubercal", "category": "Time", "allowMultiple": false, "defaultSection": "center" }
+  "description": "Every calendar merged by ubercal: clock and next event in the bar, agenda and quick-add on click, month/week/day calendar",
+  "kinds": [
+    "bar-widget",
+    "overlay"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml",
+    "overlay": "Calendar.qml"
+  },
+  "barWidget": {
+    "displayName": "ubercal",
+    "description": "Next event and agenda from ubercal",
+    "category": "Time",
+    "allowMultiple": false,
+    "defaultSection": "center"
+  },
+  "keepLoaded": true
 }
