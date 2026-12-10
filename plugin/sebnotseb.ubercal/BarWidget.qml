@@ -171,9 +171,8 @@ BarWidget {
 
   Process {
     id: proc
-    stdout: StdioCollector { id: out }
+    stdout: StdioCollector { id: out; onStreamFinished: root.load(out.text) }
     onExited: {
-      root.load(out.text)
       if (root.refreshPending) { root.refreshPending = false; Qt.callLater(function() { root.refresh(root.pendingCommand === "sync") }) }
     }
   }
@@ -208,6 +207,15 @@ BarWidget {
   }
 
   property Item loadedField: null
+
+  // Start from the last copy at once: reading ubercal takes seconds, and the
+  // widget is rebuilt on every shell restart, wake and plugin reload.
+  Process {
+    id: cached
+    command: [root.helper, "cached"]
+    running: true
+    stdout: StdioCollector { id: cachedOut; onStreamFinished: if (root.updatedAt === 0) root.load(cachedOut.text) }
+  }
 
   // Every five minutes, ubercal's own pace; the clock ticks every 30 seconds.
   Timer { interval: 300000; running: true; repeat: true; triggeredOnStart: true; onTriggered: root.refresh(false) }

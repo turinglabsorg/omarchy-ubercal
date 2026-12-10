@@ -7,6 +7,7 @@
 //   ubercal-bar sync      ask ubercal to read the calendars again, then events
 //   ubercal-bar logout    forget the tokens on this computer
 //   ubercal-bar range <from> <to>  events between two dates (YYYY-MM-DD, at most 62 days)
+//   ubercal-bar cached         the last copy, instantly, without asking ubercal
 //   ubercal-bar parse "<text>"   how a quick-add line is read, as JSON
 //   ubercal-bar add "<text>"     add it to the Google calendar, then events
 //
@@ -31,6 +32,15 @@ const LOCK = path.join(CONFIG, "refresh.lock");
 const LAST = path.join(CACHE, "events.json");
 const TIMEOUT = 20000;
 
+const LOG = path.join(CACHE, "log");
+function log(line) {
+  try {
+    fs.mkdirSync(CACHE, { recursive: true, mode: 0o700 });
+    if (fs.existsSync(LOG) && fs.statSync(LOG).size > 200_000) fs.renameSync(LOG, LOG + ".1");
+    fs.appendFileSync(LOG, `${new Date().toISOString()} ${line}\n`, { mode: 0o600 });
+  } catch {}
+}
+
 const b64url = (buffer) => buffer.toString("base64url");
 const print = (value) => process.stdout.write(JSON.stringify(value) + "\n");
 
@@ -44,8 +54,8 @@ function writePrivate(file, value) {
   fs.renameSync(temp, file);
 }
 
-async function http(url, options = {}) {
-  const response = await fetch(url, { ...options, signal: AbortSignal.timeout(TIMEOUT) });
+async function http(url, options = {}, timeout = TIMEOUT) {
+  const response = await fetch(url, { ...options, signal: AbortSignal.timeout(timeout) });
   const text = await response.text();
   if (text.length > 4_000_000) throw new Error("response too large");
   let body = null;
@@ -92,12 +102,12 @@ async function accessToken() {
   });
 }
 
-async function tool(token, name, args) {
+async function tool(token, name, args, timeout = TIMEOUT) {
   const { status, body } = await http(`${SERVER}/mcp`, {
     method: "POST",
     headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
-  });
+  }, timeout);
   if (status === 401) return { login: true };
   if (status !== 200 || !body?.result) throw new Error(`ubercal answered ${status}`);
   if (body.result.isError) throw new Error(String(body.result.content?.[0]?.text || "ubercal error").slice(0, 200));
@@ -183,24 +193,49 @@ async function add(text) {
 }
 
 async function events({ sync = false, added = null, from = null, to = null } = {}) {
+  const started = Date.now();
   const token = await accessToken();
-  if (!token) return print({ ok: false, reason: "login" });
-  if (sync) { const done = await tool(token, "sync_now", {}); if (done?.login) return print({ ok: false, reason: "login" }); }
+  if (!token) { log(`events login-needed`); return print({ ok: false, reason: "login" }); }
+  // A slow or failed read-again must not cost the events themselves.
+  if (sync) {
+    try { const done = await tool(token, "sync_now", {}, 30000); if (done?.login) return print({ ok: false, reason: "login" }); }
+    catch (error) { log(`sync_now failed: ${error.message}`); }
+  }
   const zone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
   const today = new Date(); today.setHours(0, 0, 0, 0);
   const until = new Date(today); until.setDate(until.getDate() + DAYS);
   const ranged = Boolean(from && to);
-  const result = await tool(token, "list_events", { from: ranged ? from : localDate(today), to: ranged ? to : localDate(until), time_zone: zone, max: 1000 });
-  if (result?.login) return print({ ok: false, reason: "login" });
-  const list = (result?.events || []).filter((e) => !e.free).map((e) => ({
-    title: clip(e.title, 200) || "(senza titolo)",
-    start: instant(e.start, e.all_day),
-    end: instant(e.end, e.all_day),
-    allDay: Boolean(e.all_day),
-    calendar: clip(e.calendar, 80),
-    location: clip(e.location, 160),
-    tentative: Boolean(e.tentative),
-  })).filter((e) => Number.isFinite(e.start) && Number.isFinite(e.end));
+  const ask = { from: ranged ? from : localDate(today), to: ranged ? to : localDate(until), time_zone: zone, max: 1000 };
+  const read = async () => {
+    const result = await tool(token, "list_events", ask);
+    if (result?.login) return null;
+    return (result?.events || []).filter((e) => !e.free).map((e) => ({
+      title: clip(e.title, 200) || "(senza titolo)",
+      start: instant(e.start, e.all_day),
+      end: instant(e.end, e.all_day),
+      allDay: Boolean(e.all_day),
+      calendar: clip(e.calendar, 80),
+      location: clip(e.location, 160),
+      tentative: Boolean(e.tentative),
+    })).filter((e) => Number.isFinite(e.start) && Number.isFinite(e.end));
+  };
+  let list = await read();
+  if (list === null) { log(`list_events 401`); return print({ ok: false, reason: "login" }); }
+  const last = readJson(LAST);
+  const hadEvents = !ranged && last?.events?.some((e) => e.end > Date.now());
+  // An empty answer where there were events is read again once; if it is still
+  // empty the last copy is kept and marked stale, so a hiccup on the server
+  // never blanks the calendar.
+  if (!list.length && (ranged || hadEvents)) {
+    log(`list_events empty ${ask.from}..${ask.to}, retrying`);
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+    list = (await read()) || [];
+    if (!list.length && hadEvents) {
+      log(`list_events still empty, keeping last copy`);
+      return print({ ...last, stale: true, error: "ubercal answered no events" });
+    }
+  }
+  log(`${ranged ? "range" : sync ? "sync" : "events"} ok ${list.length} in ${Date.now() - started}ms`);
   const out = { ok: true, at: Date.now(), events: list };
   if (ranged) return print({ ...out, from, to });
   writePrivate(LAST, out);
@@ -265,6 +300,7 @@ try {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(from || "") || !/^\d{4}-\d{2}-\d{2}$/.test(to || "")) throw new Error("usage: ubercal-bar range YYYY-MM-DD YYYY-MM-DD");
     await events({ from, to });
   }
+  else if (command === "cached") print(readJson(LAST) || { ok: false, reason: "empty" });
   else if (command === "parse") print(parseQuick(process.argv.slice(3).join(" ")));
   else if (command === "add") await add(process.argv.slice(3).join(" "));
   else { console.error("usage: ubercal-bar login|events|sync|parse|add|logout"); process.exit(2); }
@@ -272,6 +308,7 @@ try {
   if (command === "add") print({ ok: false, reason: "add", error: String(error.message).slice(0, 200) });
   else if (command === "range") print({ ok: false, reason: "error", error: String(error.message).slice(0, 200) });
   else if (command === "events" || command === "sync") {
+    log(`${command} failed: ${error.message}`);
     const last = readJson(LAST);
     print(last ? { ...last, stale: true, error: String(error.message).slice(0, 200) } : { ok: false, reason: "error", error: String(error.message).slice(0, 200) });
   } else { console.error(`ubercal: ${error.message}`); process.exit(1); }
